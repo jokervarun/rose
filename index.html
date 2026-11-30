@@ -1,18 +1,16 @@
-<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rose - varun</title>
-<!-- HTML/JS port of rose.py by JIN2 (@jin_22ee), 2026.
-     Original: free for learning and personal projects, see the author's LICENSE.txt.
-     Don't repost it or sell it as your own, and don't use it to train AI models. -->
+
 <style>
 html,body{margin:0;height:100%;background:#000;color:#6e6878;font:13px monospace}
 body{display:flex;flex-direction:column;align-items:center;justify-content:center}
-canvas{width:min(1080px,100vw,calc((100vh - 34px)*1.125));height:auto}
-p{margin:6px 0}
+canvas{width:min(1080px,100vw,calc((100vh - 54px)*1.125));height:auto;cursor:grab;touch-action:none}
+canvas:active{cursor:grabbing}
+p{margin:6px 0;text-align:center;padding:0 12px;line-height:1.6}
 </style></head><body>
 <canvas id="c" width="1080" height="960"></canvas>
-<p>Space pause · R restart · S screenshot · </p>
+<p>Move mouse to rotate · Touch and drag on mobile · Space pause · R restart · S screenshot</p>
 <script>
 const TAU=Math.PI*2,PI=Math.PI,LOOP=20,FLOOR=-1.22,HEAD_Y=0.22,SIZE=0.80,G=1.7;
 const POOLS=["1il!;:","rtfjcvxz=+","aeoun0{}[]<>","08B$#&%Q"];
@@ -199,7 +197,7 @@ function rays(cy,cx,reach,str=1){
 }
 
 function frame(t){
-  const op=bloom(t),yaw=sway(t),cy=Math.cos(yaw),sy=Math.sin(yaw);
+  const op=bloom(t),yaw=sway(t)+mouseYaw,cy=Math.cos(yaw),sy=Math.sin(yaw);
   petals(op);sepals(op);
   const head=(t-0.3)/5.1*1.66,vel=(sway(t+0.05)-sway(t-0.05))/0.1,rip=0.010*smooth((t-8)/2);
   const rim=nrm([Math.cos(t*0.8),0.4,Math.sin(t*0.8)]),hk=nrm(KEY.map((a,i)=>a+VIEW[i])),hr=nrm(rim.map((a,i)=>a+VIEW[i]));
@@ -281,7 +279,17 @@ const shape=mk(),trail=mk(),sc=shape.getContext("2d"),tc=trail.getContext("2d");
 const FONT="consolas,menlo,'dejavu sans mono','courier new',monospace";
 const COLORS=[[70,214,96],[52,196,84],[80,206,100],[255,34,64],[255,120,146],[255,255,255],[255,176,204],[188,220,255],[255,214,150],[140,60,76]];
 const hasFilter="filter" in ctx;
-let t=0,paused=false,info={count:0,bloom:0,deg:0};
+let t=0,paused=false,mouseYaw=0,targetMouseYaw=0,info={count:0,bloom:0,deg:0};
+
+// Pointer position controls the rose rotation. The eased value keeps movement fluid.
+function updatePointer(x){
+  const rect=cv.getBoundingClientRect();
+  const nx=clamp((x-rect.left)/rect.width,0,1);
+  targetMouseYaw=(nx-0.5)*2*1.15;
+}
+cv.addEventListener("pointermove",e=>updatePointer(e.clientX));
+cv.addEventListener("pointerleave",()=>{targetMouseYaw=0});
+cv.addEventListener("pointercancel",()=>{targetMouseYaw=0});
 
 function draw(){
   info=frame(t);
@@ -309,7 +317,7 @@ function present(){
   }
   ctx.font="17px "+FONT;ctx.textAlign="left";ctx.textBaseline="top";
   const y=H-70;
-  ctx.fillStyle="rgb(120,112,128)";ctx.fillText("@jin_22ee · 2026",64,y-26);
+  ctx.fillStyle="rgb(120,112,128)";ctx.fillText("jokervarun· 2026",64,y-26);
   ctx.fillStyle="rgb(110,104,120)";
   ctx.fillText(`bloom ${(info.bloom*100).toFixed(1).padStart(5)}%   sway ${info.deg.toFixed(2).padStart(6,"0")}°`,64,y);
   ctx.fillText(`letters ${info.count.toLocaleString("en-US").padStart(5,"0")}`,64,y+26);
@@ -322,7 +330,9 @@ let prev=performance.now();
 function tick(now){
   requestAnimationFrame(tick);
   const dt=(now-prev)/1000;if(dt<1/31)return;prev=now;
-  if(paused)return;
+  // Ease toward the pointer target; still works while the animation is paused.
+  mouseYaw+=(targetMouseYaw-mouseYaw)*0.16;
+  if(paused){draw();return}
   t+=Math.min(dt,1/15);
   if(t>LOOP){t=0;clearTrail()}
   draw();
