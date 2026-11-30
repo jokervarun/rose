@@ -1,555 +1,336 @@
-# Rose
-# JIN2 · @jin_22ee · 2026. Free for learning and personal projects. See LICENSE.txt.
-# Don't repost it or sell it as your own, and don't use it to train AI models.
-#
-#   pip install -r requirements.txt
-#   python rose.py
-#
-# Space pause, R restart, S screenshot, Esc quit
-
-import sys
-import time
-from pathlib import Path
-
-import numpy as np
-import pygame
-
-TAU = np.pi * 2
-LOOP = 20.0         # length of one run (s)
-FLOOR = -1.22
-
-POOLS = ["1il!;:", "rtfjcvxz=+", "aeoun0{}[]<>", "08B$#&%Q"]   # dark -> bright
-CHARS = " .,:~+*^01|/\\-_#()x" + "".join(POOLS)
-AT = {c: i for i, c in enumerate(CHARS)}
-FILL = np.array([[AT[p[k % len(p)]] for k in range(12)] for p in POOLS])
-
-STEM, LEAF, SEPAL, PETAL, EDGE, GLINT, FIRE_R, FIRE_B, DUST, REFL = range(10)
-
-
-def smooth(x):
-    x = np.clip(x, 0.0, 1.0)
-    return x * x * (3 - 2 * x)
-
-
-# stem and leaves
-
-HEAD_Y = 0.22
-
-
-def stem_curve(s):
-    # centre line, s = 0 at the bottom, 1 under the flower
-    y = -1.150222 + s * (HEAD_Y + 1.15)
-    x = 0.045 * np.sin(s * 3.100222 + 0.4) - 0.02
-    z = 0.020222 * np.sin(s * 2.0)
-    return np.stack([x, y, z], -1)
-
-
-def stem():
-    s, phi = [a.ravel() for a in np.meshgrid(np.linspace(0, 1, 260), np.linspace(0, TAU, 14, endpoint=False))]
-    c = stem_curve(s)
-    n = np.stack([np.cos(phi), np.zeros_like(phi), np.sin(phi)], 1)
-    r = 0.026 + 0.006 * (1 - s)
-    return c + n * r[:, None], n, s
-
-
-def leaf(at, side, length, lift, twist):
-    # pointed oval, folded along the midrib, tip bending down
-    s, w = [a.ravel() for a in np.meshgrid(np.linspace(0, 1, 70), np.linspace(-1, 1, 25))]
-    base = stem_curve(np.array(at))
-    d = np.array([side * np.cos(lift), np.sin(lift), 0.25 * twist])
-    d /= np.linalg.norm(d)
-    wide = np.cross(d, [0, 0, 1.0])
-    wide /= np.linalg.norm(wide)
-    up = np.cross(wide, d)
-    hw = 0.15 * np.sin(np.pi * np.clip(s, 0, 1)) ** 0.75 * length / 0.42
-    p = (base + d * 0.07 + d * (s * length)[:, None] + wide * (w * hw)[:, None]
-         + up * (0.05 * np.abs(w) - 0.10 * s ** 2)[:, None])
-    du = np.gradient(p.reshape(25, 70, 3), axis=1).reshape(-1, 3)
-    dv = np.gradient(p.reshape(25, 70, 3), axis=0).reshape(-1, 3)
-    n = np.cross(du, dv)
-    n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-9
-    n *= np.sign(n @ up + 1e-9)[:, None]
-    return p, n, s
-
-
-STEM_P, STEM_N, STEM_S = stem()
-LEAF_AT = [0.32, 0.55]
-LEAVES = [leaf(LEAF_AT[0], -1, 0.42, 0.35, 1), leaf(LEAF_AT[1], 1, 0.36, 0.45, -1)]
-
-SEP_S, SEP_W = [x.ravel() for x in np.meshgrid(np.linspace(0, 1, 34), np.linspace(-1, 1, 9))]
-
-
-def sepals(open_):
-    # five sepals, spread sideways, folding further back as the flower opens
-    P, N = [], []
-    s, w = SEP_S, SEP_W
-    beta = (1.05 + 0.35 * open_) + (0.55 + 0.75 * open_) * s
-    L = 0.36 - 0.06 * open_
-    for i in range(5):
-        a = TAU * i / 5 + 0.3
-        r = 0.045 + L * s * np.sin(beta)
-        ang = a + w * 0.10 * (1 - s) ** 1.3 / np.maximum(r / 0.2, 0.25)
-        y = HEAD_Y + 0.02 + L * s * np.cos(beta)
-        p = np.stack([np.cos(ang) * r, y, np.sin(ang) * r], 1)
-        n = np.stack([np.cos(ang) * np.cos(beta), -np.sin(beta), np.sin(ang) * np.cos(beta)], 1)
-        P.append(p)
-        N.append(n / np.linalg.norm(n, axis=1, keepdims=True))
-    return np.concatenate(P), np.concatenate(N)
-
-
-N_SEPAL = 5 * len(SEP_S)
-
-
-# bloom: one spiral surface, blended from a closed bud
-
-NT, NX = 1300, 40
-TH, XX = np.meshgrid(np.linspace(2.2 * np.pi, 20 * np.pi, NT), np.linspace(0, 1, NX))
-THN = (TH - TH.min()) / (TH.max() - TH.min())           # 0 outer .. 1 heart
-PETAL_ID = np.floor(3.6 * TH / TAU).astype(int)
-SIZE = 0.80
-
-
-def petals(open_):
-    A = 1.60 + 4.00 * open_
-    phi = (np.pi / 2) * np.exp(-TH / (A * np.pi))
-    X = 1 - 0.5 * (1.25 * (1 - np.mod(3.6 * TH, TAU) / np.pi) ** 2 - 0.25) ** 2
-    yy = 1.95653 * XX ** 2 * (1.27689 * XX - 1) ** 2 * np.sin(phi)
-    r = X * (XX * np.sin(phi) + yy * np.cos(phi))
-    p = np.stack([r * np.sin(TH), X * (XX * np.cos(phi) - yy * np.sin(phi)), r * np.cos(TH)], -1) * SIZE
-    p[..., 1] *= 0.84 + 0.16 * open_
-    p[..., [0, 2]] *= 1.05 - 0.05 * open_
-    p[..., 1] += HEAD_Y
-    # closed bud: egg profile, inner layers slightly smaller
-    h = XX
-    r = 0.170 * h ** 0.70 * (1 - h) ** 0.75 / 0.367 * (1 - 0.30 * THN) + 0.003
-    bud = np.stack([r * np.sin(TH), HEAD_Y + 0.03 + 0.52 * h * (1 - 0.06 * THN), r * np.cos(TH)], -1)
-    w = smooth(open_ / 0.6)
-    p = bud * (1 - w) + p * w
-    du = np.gradient(p, axis=1)
-    dv = np.gradient(p, axis=0)
-    n = np.cross(du, dv)
-    n /= np.linalg.norm(n, axis=-1, keepdims=True) + 1e-9
-    out = np.stack([np.sin(TH), np.zeros_like(TH) + 0.2, np.cos(TH)], -1)
-    n *= np.sign((n * out).sum(-1, keepdims=True) + 1e-9)
-    edge = XX > 0.93
-    return p.reshape(-1, 3), n.reshape(-1, 3), edge.reshape(-1)
-
-
-PETAL_J = PETAL_ID.reshape(-1) - PETAL_ID.min()
-PETAL_SJ = 1 - THN.reshape(-1)                          # 0 heart .. 1 outer
-PETAL_V = XX.reshape(-1)
-
-
-def bloom(t):
-    # 0 = bud, 1 = full bloom
-    u = np.clip((t - 5.5) / 9.0, 0, 1)
-    return u * (2 - u) * 0.55 + u * u * (3 - 2 * u) * 0.45
-
-
-# drawing order: stem, leaves, sepals, then the bud from base to tip
-
-O_STEM = STEM_S
-O_LEAF = [LEAF_AT[k] + 0.05 + LEAVES[k][2] * 0.25 for k in range(2)]
-O_SEPAL = 1.0 + 0.10 * np.tile(SEP_S, 5)
-O_PETAL = 1.10 + PETAL_V * 0.42 + PETAL_SJ * 0.10
-O_MAX = 1.66
-DRAW = (0.3, 5.4)
-
-
-def reveal(order, t):
-    head = (t - DRAW[0]) / (DRAW[1] - DRAW[0]) * O_MAX
-    soft = np.where(order >= 1.0, 0.09, 0.05)
-    return smooth((head - order) / soft), (np.abs(head - order) < 0.03) & (order < 1.0)
-
-
-# lights, motion
-
-def lights(t):
-    key = np.array([-0.35, 0.85, 0.65])
-    rim = np.array([np.cos(t * 0.8), 0.4, np.sin(t * 0.8)])
-    return key / np.linalg.norm(key), rim / np.linalg.norm(rim)
-
-
-def sway(t):
-    return 0.22 * np.sin(max(t - 7.0, 0) * 0.35) * smooth((t - 7.0) / 4.0)
-
-
-def rot_y(p, a):
-    c, s = np.cos(a), np.sin(a)
-    return np.stack([c * p[:, 0] + s * p[:, 2], p[:, 1], -s * p[:, 0] + c * p[:, 2]], 1)
-
-
-# particles
-
-SPK = np.random.default_rng(13).random((1600, 5))
-
-
-def sparks(t, tip_pts):
-    # thrown off the growing stem, pulled down
-    if len(tip_pts) == 0 or t > DRAW[1] + 0.2:
-        return np.zeros((0, 3)), np.zeros(0), np.zeros(0, int)
-    k = (SPK[:, 0] * len(tip_pts)).astype(int)
-    age = (t * 1.7 + SPK[:, 1]) % 1.0
-    a = SPK[:, 2] * TAU
-    v = np.stack([np.cos(a) * (0.3 + 0.5 * SPK[:, 3]), 0.3 + 0.7 * SPK[:, 4], np.sin(a) * (0.3 + 0.5 * SPK[:, 3])], 1)
-    p = tip_pts[k] + v * (age * 0.55)[:, None] - np.array([0, 1.0, 0]) * (0.5 * 1.4 * (age * 0.55) ** 2)[:, None]
-    glow = (1 - age) ** 1.4 * (0.6 + 0.4 * np.sin(age * 25 + a))
-    return p, glow, np.where(SPK[:, 3] > 0.6, GLINT, DUST)
-
-
-GLITTER = np.random.default_rng(21).random((700, 5))
-
-
-def glitter(t):
-    # slow cloud of twinkling dust around the rose
-    g = GLITTER
-    a = g[:, 0] * TAU + t * (0.05 + 0.08 * g[:, 1])
-    r = 0.55 + 1.6 * g[:, 2] ** 0.7
-    y = -1.1 + 2.3 * g[:, 3] + 0.05 * np.sin(t * 0.6 + g[:, 4] * TAU)
-    p = np.stack([np.cos(a) * r, y, np.sin(a) * r * 0.6 - 0.35], 1)
-    tw = np.clip(np.sin(t * (1.2 + 2.5 * g[:, 1]) + g[:, 4] * 40), 0, 1) ** 6
-    glow = (0.10 + 0.85 * tw) * smooth((t - 1.0 - g[:, 3] * 3.0) / 1.5)
-    kind = np.select([g[:, 4] < 0.12, g[:, 4] < 0.3], [FIRE_B, FIRE_R], GLINT)
-    return p, glow, kind
-
-
-DEW = np.random.default_rng(31).random((40, 2))
-
-# falling drops: hang on a low petal tip, fall, splash
-_open = petals(1.0)[0]
-_low = np.flatnonzero((PETAL_SJ > 0.7) & (PETAL_V > 0.82))
-DROP_AT = _low[np.argsort(_open[_low, 1])[:400:67]]
-DROP_T0 = 13.4 + np.array([0.0, 1.5, 2.8, 4.0])
-SPLASH = np.random.default_rng(51).random((8, 2))
-G_DROP = 1.7
-
-
-def dew_drops(t, flower):
-    P, S, T = [], [], []
-    for idx, t0 in zip(DROP_AT, DROP_T0):
-        tau = t - t0
-        if tau < 0:
-            continue
-        hang = 1.4
-        start = flower[idx] + np.array([0, -0.012, 0.01])
-        if tau < hang:
-            g = 0.006 + 0.012 * tau / hang
-            P.append(start + np.array([[0, 0, 0], [g, 0, 0], [-g, 0, 0], [0, -g, 0], [0, -2 * g, 0]]))
-            S.append([0.8 + 0.5 * tau / hang] * 5)
-            T.append([FIRE_B] * 5)
-            continue
-        u = tau - hang
-        y = start[1] - 0.5 * G_DROP * u ** 2
-        if y > FLOOR + 0.02:
-            v = G_DROP * u
-            for j, back in enumerate((0.0, 0.02, 0.04, 0.07, 0.10)):
-                P.append(np.array([[start[0], y + back * min(v, 1.2), start[2]]]))
-                S.append([1.3 - 0.22 * j])
-                T.append([FIRE_B])
-        else:
-            w = u - np.sqrt(2 * (start[1] - FLOOR) / G_DROP)
-            if w > 0.7:
-                continue
-            a = SPLASH[:, 0] * TAU
-            sp = 0.25 + 0.35 * SPLASH[:, 1]
-            px = start[0] + np.cos(a) * sp * w
-            pz = start[2] + np.sin(a) * sp * w * 0.5
-            py = FLOOR + 0.02 + 0.9 * sp * w - 0.5 * G_DROP * w ** 2
-            ok = py >= FLOOR
-            P.append(np.stack([px, py, pz], 1)[ok])
-            S.append(np.full(ok.sum(), 0.9 * (1 - w / 0.7)))
-            T.append(np.full(ok.sum(), FIRE_B))
-    if not P:
-        return np.zeros((0, 3)), np.zeros(0), np.zeros(0, int)
-    return np.concatenate(P), np.concatenate([np.asarray(x, float) for x in S]), np.concatenate([np.asarray(x, int) for x in T])
-
-
-# camera, scene
-
-def look(P):
-    target, eye = np.array([0, -0.05, 0]), np.array([0.0, 1.75, 4.0])
-    fwd = (target - eye) / np.linalg.norm(target - eye)
-    right = np.cross(fwd, [0, 1.0, 0])
-    right /= np.linalg.norm(right)
-    up = np.cross(right, fwd)
-    rel = P - eye
-    return rel @ right, rel @ up, rel @ fwd, -fwd
-
-
-def scene(t):
-    yaw = sway(t)
-    op = bloom(t)
-    pp, pn, pedge = petals(op)
-    sep_p, sep_n = sepals(op)
-    lp = [lf[0] for lf in LEAVES]
-    ln = [lf[1] for lf in LEAVES]
-    body = np.concatenate([STEM_P] + lp + [sep_p, pp])
-    normal = np.concatenate([STEM_N] + ln + [sep_n, pn])
-    order = np.concatenate([O_STEM] + O_LEAF + [O_SEPAL, O_PETAL])
-    kind = np.concatenate([np.full(len(STEM_P), STEM), np.full(len(lp[0]) + len(lp[1]), LEAF),
-                           np.full(N_SEPAL, SEPAL), np.where(pedge, EDGE, PETAL)])
-    part = np.concatenate([np.zeros(len(STEM_P), int), np.ones(len(lp[0]), int), np.full(len(lp[1]), 2),
-                           np.full(N_SEPAL, 3), 10 + PETAL_J])
-    k, tip = reveal(order, t)
-
-    # outer, lower petals lag behind the sway
-    vel = (sway(t + 0.05) - sway(t - 0.05)) / 0.1
-    fi0 = len(body) - len(pp)
-    loose = np.clip((PETAL_SJ - 0.45) / 0.55, 0, 1) * PETAL_V ** 2 * op
-    ripple = 0.010 * np.sin(t * 2.4 + PETAL_J * 1.7) * smooth((t - 8.0) / 2.0)
-    body[fi0:, 0] += -0.10 * vel * loose
-    body[fi0:, 1] += (ripple - 0.006 * np.abs(vel)) * loose
-    body = rot_y(body, yaw)
-    normal = rot_y(normal, yaw)
-
-    key, rim = lights(t)
-    view = look(np.zeros((1, 3)))[3]
-    diff = np.clip(normal @ key, 0, 1)
-    half_k = (key + view) / np.linalg.norm(key + view)
-    half_r = (rim + view) / np.linalg.norm(rim + view)
-    spec = np.clip(normal @ half_k, 0, 1) ** 24 + 0.7 * np.clip(normal @ half_r, 0, 1) ** 18
-    is_petal = kind >= PETAL
-    depth = np.concatenate([np.ones(len(body) - len(pp)), 0.74 + 0.26 * PETAL_SJ])   # darker heart
-    shade = (0.62 + 0.60 * diff + np.where(is_petal, 0.35, 0.25) * spec) * depth
-
-    # dew on the outer petals
-    if op > 0.85:
-        outer = np.flatnonzero(PETAL_SJ > 0.55)
-        idx = outer[(DEW[:, 0] * len(outer)).astype(int)] + len(body) - len(pp)
-        tw = np.clip(np.sin(t * 3 + DEW[:, 1] * 30), 0, 1) ** 8
-        kind[idx] = np.where(tw > 0.4, GLINT, kind[idx])
-        shade[idx] = np.maximum(shade[idx], 0.6 + 0.6 * tw)
-
-    part = np.where(k < 0.96, -2, part)
-    shade = np.where(k < 0.96, np.where(tip, 1.2, 0.0), shade)
-    kind = np.where(k < 0.96, np.where(tip, GLINT, DUST), kind)
-
-    refl = body.copy()                                  # floor reflection
-    refl[:, 1] = 2 * FLOOR - refl[:, 1]
-    rs = np.where(k >= 0.96, 0.18 * np.clip(shade, 0, 1.2), 0)
-
-    sp, ss, st = sparks(t, body[tip])
-    gp, gs, gt = glitter(t)
-    dp, ds, dt_ = dew_drops(t, body[len(body) - len(pp):])
-    P = np.concatenate([body, refl, gp, sp, dp])
-    shade = np.concatenate([shade, rs, gs, ss, ds])
-    tag = np.concatenate([kind, np.full(len(refl), REFL), gt, st, dt_])
-    pp_ = np.concatenate([part, np.full(len(P) - len(part), -1)])
-    return P, shade, tag, pp_, {"bloom": float(op), "deg": float(np.degrees(yaw) % 360)}
-
-
-def outline_letter(gx, gy):
-    ax, ay = np.abs(gx), np.abs(gy)
-    c = np.where(ax > 2 * ay, AT["|"], np.where(ay > 2 * ax, np.where(gy > 0, AT["_"], AT["-"]),
-                 np.where(gx * gy > 0, AT["/"], AT["\\"])))
-    return np.where((ax + ay) == 0, AT["+"], c)
-
-
-def rays(char, lum, tag, cy, cx, reach, rows, cols, strength=1.0):
-    for dist in range(1, reach + 1):
-        fade = (1 - dist / (reach + 1)) * strength
-        for (dy, dx, ch) in ((0, 1, "-"), (0, -1, "-"), (1, 0, "|"), (-1, 0, "|")):
-            yy, xx = cy + dy * dist, cx + dx * dist * 2
-            if 0 <= yy < rows and 0 <= xx < cols and lum[yy, xx] < fade:
-                char[yy, xx], lum[yy, xx], tag[yy, xx] = AT[ch], fade, GLINT
-        if dist <= reach // 2:
-            for (dy, dx, ch) in ((1, 1, "\\"), (-1, -1, "\\"), (1, -1, "/"), (-1, 1, "/")):
-                yy, xx = cy + dy * dist, cx + dx * dist
-                if 0 <= yy < rows and 0 <= xx < cols and lum[yy, xx] < fade * 0.7:
-                    char[yy, xx], lum[yy, xx], tag[yy, xx] = AT[ch], fade * 0.7, GLINT
-    char[cy, cx], lum[cy, cx] = AT["*"], 1.0
-
-
-def frame(t, cols, rows, aspect):
-    P, shade, T, K, info = scene(t)
-    x, y, z, _ = look(P)
-    F = 2.9
-    zz = np.maximum(z, 0.2)
-    sx = (0.5 + x / zz * F * 0.5) * cols
-    sy = (0.5 - y / zz * F * 0.5 * aspect) * rows
-    order = np.argsort(-z)                              # far to near
-    sx, sy, z, shade, T, K = sx[order], sy[order], z[order], shade[order], T[order], K[order]
-    ix, iy = sx.astype(int), sy.astype(int)
-    ok = (ix >= 0) & (ix < cols) & (iy >= 0) & (iy < rows) & (z > 0.2)
-
-    part = np.full((rows, cols), -1)
-    depth = np.full((rows, cols), 99.0)
-    lum = np.zeros((rows, cols))
-    tag = np.zeros((rows, cols), int)
-    b = ok & (K >= 0)
-    part[iy[b], ix[b]], depth[iy[b], ix[b]] = K[b], z[b]
-    lum[iy[b], ix[b]], tag[iy[b], ix[b]] = shade[b], T[b]
-    body = part >= 0
-
-    # outlines: next to empty space or to a different part further back
-    pp = np.pad(part, 1, constant_values=-1)
-    pd = np.pad(depth, 1, constant_values=99)
-    edge = np.zeros_like(body)
-    gx = np.zeros((rows, cols))
-    gy = np.zeros((rows, cols))
-    for dy in (-1, 0, 1):
-        for dx in (-1, 0, 1):
-            if dx == dy == 0:
-                continue
-            nb = pp[1 + dy:rows + 1 + dy, 1 + dx:cols + 1 + dx]
-            nz = pd[1 + dy:rows + 1 + dy, 1 + dx:cols + 1 + dx]
-            out = body & ((nb < 0) | ((nb != part) & (nz > depth + 0.035)))
-            gx += dx * out
-            gy += dy * out
-            if dx == 0 or dy == 0:
-                edge |= out
-
-    r, c = np.mgrid[0:rows, 0:cols]
-    h = (r * 7919 + c * 104729) % 9973
-    level = np.clip((lum * 3.2).astype(int), 0, 3)
-    inside = FILL[level, (h + (t * 4 + h % 11).astype(int)) % 12]
-    sparkle = body & (tag == GLINT)
-    char = np.where(body, np.where(edge, outline_letter(gx, gy), inside), 0)
-    char = np.where(sparkle, AT["*"], char)
-    lum = np.where(body, np.where(edge, np.maximum(0.85, lum), np.clip(0.45 + 0.55 * lum / 0.9, 0.45, 1)), 0)
-
-    # particles, reflection
-    fx = ok & (K < 0) & (shade > 0.02)
-    hidden = body[iy[fx], ix[fx]] & (depth[iy[fx], ix[fx]] < z[fx])
-    fi, fj, fs, ft = (a[fx][~hidden] for a in (iy, ix, shade, T))
-    keep = ~body[fi, fj]
-    fi, fj, fs, ft = fi[keep], fj[keep], fs[keep], ft[keep]
-    refl = FILL[np.clip((fs * 6).astype(int), 0, 1), (fi * 31 + fj) % 12]
-    mote = np.where(fs > 0.7, AT["*"], np.where(fs > 0.35, AT["+"], AT["."]))
-    char[fi, fj], lum[fi, fj], tag[fi, fj] = np.where(ft == REFL, refl, mote), np.clip(fs, 0, 1), ft
-
-    # rays: brightest glints, falling drops, brightest dust
-    score = np.where(sparkle, lum + (h % 7) * 0.01, 0)
-    for n, idx in enumerate(np.argsort(score.ravel())[::-1][:4]):
-        if score.ravel()[idx] <= 0:
-            break
-        cy, cx = divmod(int(idx), cols)
-        rays(char, lum, tag, cy, cx, int(4 + 6 * (0.5 + 0.5 * np.sin(t * 7 + n * 1.7))), rows, cols)
-    drop = (ft == FIRE_B) & (fs > 1.0)
-    for cy, cx in zip(fi[drop], fj[drop]):
-        rays(char, lum, tag, int(cy), int(cx), 5, rows, cols)
-    bright = (fs > 0.9) & np.isin(ft, [GLINT, FIRE_B, FIRE_R])
-    for cy, cx, v in list(zip(fi[bright], fj[bright], fs[bright]))[:5]:
-        rays(char, lum, tag, int(cy), int(cx), int(2 + 3 * min(v, 1.1)), rows, cols, strength=0.6)
-    return char, lum, tag, info, int(body.sum())
-
-
-# window
-
-TITLE = "Rose - JIN2"
-SIGN = "@jin_22ee · 2026"
-CW, CH, FONT_PX = 9, 14, 15
-W, H = 1080, 960
-COLS, ROWS = W // CW, H // CH
-ASPECT = (COLS * CW) / (ROWS * CH)
-TRAIL = 0.5
-COLORS = np.array([[70, 214, 96], [52, 196, 84], [80, 206, 100], [255, 34, 64], [255, 120, 146], [255, 255, 255],
-                   [255, 176, 204], [188, 220, 255], [255, 214, 150], [140, 60, 76]], np.float32) / 255
-DIM, PINK = (110, 104, 120), (255, 122, 182)
-MONO = "consolas,menlo,dejavusansmono,couriernew,monospace"
-
-
-def hud(info):
-    return f"bloom {info['bloom'] * 100:5.1f}%   sway {info['deg']:06.2f}°"
-
-
-def glyphs():
-    font = pygame.font.SysFont(MONO, FONT_PX)
-    atlas = []
-    for ch in CHARS:
-        s = pygame.Surface((CW, CH))
-        g = font.render(ch, True, (255, 255, 255))
-        s.blit(g, ((CW - g.get_width()) // 2, (CH - g.get_height()) // 2))
-        atlas.append(pygame.surfarray.array3d(s)[:, :, 0].T.astype(np.float32) / 255)
-    return np.stack(atlas)
-
-
-class Canvas:
-    def __init__(self, atlas):
-        self.atlas = (atlas * 255).astype(np.uint8)
-        self.shape = pygame.Surface((COLS * CW, ROWS * CH))
-        self.trail = pygame.Surface((W, H))
-        self.fade = (int(TRAIL * 255),) * 3
-
-    def reset(self):
-        self.trail.fill((0, 0, 0))
-
-    def draw(self, t):
-        char, lum, tag, info, count = frame(t, COLS, ROWS, ASPECT)
-        mask = self.atlas[char.T].transpose(0, 3, 1, 2).reshape(COLS * CW, ROWS * CH)
-        pygame.surfarray.blit_array(self.shape, np.repeat(mask[..., None], 3, 2))
-        col = (COLORS[np.clip(tag, 0, len(COLORS) - 1)] * np.clip(lum, 0, 1)[..., None] * 255).astype(np.uint8)
-        tint = pygame.transform.scale(pygame.surfarray.make_surface(col.transpose(1, 0, 2)), self.shape.get_size())
-        self.shape.blit(tint, (0, 0), special_flags=pygame.BLEND_MULT)
-        self.trail.fill(self.fade, special_flags=pygame.BLEND_MULT)     # previous frame fades
-        self.trail.blit(self.shape, (0, 0), special_flags=pygame.BLEND_MAX)
-        return self.trail, info, count
-
-
-def blur(surf, k, radius):
-    small = pygame.transform.smoothscale(surf, (W // k, H // k))
-    if hasattr(pygame.transform, "gaussian_blur"):
-        small = pygame.transform.gaussian_blur(small, max(1, radius // k))
-    return pygame.transform.smoothscale(small, (W, H))
-
-
-def glow_layer(surf, amount):
-    layer = surf.copy()
-    layer.fill((int(255 * amount),) * 3, special_flags=pygame.BLEND_MULT)
-    return layer
-
-
-def window_size():
-    # shrink on small / scaled displays
-    info = pygame.display.Info()
-    k = 1.0
-    if info.current_w > 0 and info.current_h > 0:
-        k = min(1.0, 0.85 * info.current_h / H, 0.95 * info.current_w / W)
-    return int(W * k), int(H * k)
-
-
-def main():
-    pygame.init()
-    size = window_size()
-    window = pygame.display.set_mode(size)
-    pygame.display.set_caption(TITLE)
-    screen = pygame.Surface((W, H))
-    small = pygame.font.SysFont(MONO, 17)
-    canvas, clock = Canvas(glyphs()), pygame.time.Clock()
-    t, paused = 0.0, False
-    art, info, count = canvas.draw(t)
-    while True:
-        for e in pygame.event.get():
-            if e.type == pygame.QUIT or (e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE):
-                pygame.quit()
-                return
-            if e.type == pygame.KEYDOWN and e.key == pygame.K_SPACE:
-                paused = not paused
-            if e.type == pygame.KEYDOWN and e.key == pygame.K_r:
-                t = 0.0
-                canvas.reset()
-            if e.type == pygame.KEYDOWN and e.key == pygame.K_s:
-                pygame.image.save(screen, str(Path(__file__).with_name(f"rose_{int(time.time())}.png")))
-        dt = clock.tick(30) / 1000
-        if not paused:
-            t += min(dt, 1 / 15)
-            if t > LOOP:
-                t = 0.0
-                canvas.reset()
-            art, info, count = canvas.draw(t)
-        screen.fill((0, 0, 0))
-        screen.blit(art, (0, 0))
-        screen.blit(glow_layer(blur(art, 4, 5), 0.75), (0, 0), special_flags=pygame.BLEND_ADD)
-        screen.blit(glow_layer(blur(art, 8, 22), 0.45), (0, 0), special_flags=pygame.BLEND_ADD)
-        y = H - 70
-        screen.blit(small.render(SIGN, True, (120, 112, 128)), (64, y - 26))
-        screen.blit(small.render(hud(info), True, DIM), (64, y))
-        screen.blit(small.render(f"letters {count:05,d}", True, DIM), (64, y + 26))
-        tt = small.render(f"{'●' if int(t * 2) % 2 == 0 else ' '} t {t:05.2f}s", True, PINK)
-        screen.blit(tt, (W - 64 - tt.get_width(), 30))
-        window.blit(screen if size == (W, H) else pygame.transform.smoothscale(screen, size), (0, 0))
-        pygame.display.flip()
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rose - varun</title>
+<!-- HTML/JS port of rose.py by JIN2 (@jin_22ee), 2026.
+     Original: free for learning and personal projects, see the author's LICENSE.txt.
+     Don't repost it or sell it as your own, and don't use it to train AI models. -->
+<style>
+html,body{margin:0;height:100%;background:#000;color:#6e6878;font:13px monospace}
+body{display:flex;flex-direction:column;align-items:center;justify-content:center}
+canvas{width:min(1080px,100vw,calc((100vh - 34px)*1.125));height:auto}
+p{margin:6px 0}
+</style></head><body>
+<canvas id="c" width="1080" height="960"></canvas>
+<p>Space pause · R restart · S screenshot · </p>
+<script>
+const TAU=Math.PI*2,PI=Math.PI,LOOP=20,FLOOR=-1.22,HEAD_Y=0.22,SIZE=0.80,G=1.7;
+const POOLS=["1il!;:","rtfjcvxz=+","aeoun0{}[]<>","08B$#&%Q"];
+const CHARS=" .,:~+*^01|/\\-_#()x"+POOLS.join("");
+const AT={};[...CHARS].forEach((c,i)=>AT[c]=i);
+const FILL=POOLS.map(p=>Array.from({length:12},(_,k)=>AT[p[k%p.length]]));
+const STEM=0,LEAF=1,SEPAL=2,PETAL=3,EDGE=4,GLINT=5,FIRE_R=6,FIRE_B=7,DUST=8,REFL=9;
+const clamp=(x,a,b)=>x<a?a:x>b?b:x;
+const smooth=x=>{x=clamp(x,0,1);return x*x*(3-2*x)};
+const nrm=v=>{const l=Math.hypot(...v)||1;return v.map(a=>a/l)};
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+function rng(s){return()=>{s|=0;s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const rand=(seed,n,m)=>{const r=rng(seed);return Array.from({length:n},()=>Array.from({length:m},r))};
+
+// normals of a [row][col] grid of points (np.gradient style), written at point offset o
+function gradN(P,N,o,nr,nc){
+  for(let r=0;r<nr;r++)for(let c=0;c<nc;c++){
+    const c0=c>0?c-1:c,c1=c<nc-1?c+1:c,r0=r>0?r-1:r,r1=r<nr-1?r+1:r;
+    const a=(o+r*nc+c0)*3,b=(o+r*nc+c1)*3,d=(o+r0*nc+c)*3,e=(o+r1*nc+c)*3,i=(o+r*nc+c)*3;
+    const ux=P[b]-P[a],uy=P[b+1]-P[a+1],uz=P[b+2]-P[a+2],vx=P[e]-P[d],vy=P[e+1]-P[d+1],vz=P[e+2]-P[d+2];
+    const x=uy*vz-uz*vy,y=uz*vx-ux*vz,z=ux*vy-uy*vx,l=Math.sqrt(x*x+y*y+z*z)+1e-9;
+    N[i]=x/l;N[i+1]=y/l;N[i+2]=z/l;
+  }
+}
+
+// body layout
+const N_ST=3640,N_LF=1750,N_SEP=1530,NT=1300,NX=40,N_PET=NT*NX;
+const O_L1=N_ST,O_L2=O_L1+N_LF,O_SEP=O_L2+N_LF,O_PET=O_SEP+N_SEP,NB=O_PET+N_PET;
+const BP=new Float32Array(NB*3),BN=new Float32Array(NB*3),ORD=new Float32Array(NB),PART=new Int16Array(NB),KIND=new Uint8Array(NB);
+const WP=new Float32Array(NB*3),SH=new Float32Array(NB),KW=new Uint8Array(NB);
+
+// stem and leaves
+const stemC=s=>[0.045*Math.sin(s*3.100222+0.4)-0.02,-1.150222+s*(HEAD_Y+1.15),0.020222*Math.sin(s*2)];
+for(let j=0;j<14;j++)for(let i=0;i<260;i++){
+  const s=i/259,k=j*260+i,ph=TAU*j/14,c=stemC(s),r=0.026+0.006*(1-s),n=[Math.cos(ph),0,Math.sin(ph)];
+  for(let q=0;q<3;q++){BP[k*3+q]=c[q]+n[q]*r;BN[k*3+q]=n[q]}
+  ORD[k]=s;PART[k]=0;KIND[k]=STEM;
+}
+function leaf(at,side,len,lift,tw){
+  const ns=70,nw=25,P=new Float32Array(ns*nw*3),N=new Float32Array(ns*nw*3),S=new Float32Array(ns*nw);
+  const base=stemC(at),d=nrm([side*Math.cos(lift),Math.sin(lift),0.25*tw]),wd=nrm(cross(d,[0,0,1])),up=cross(wd,d);
+  for(let j=0;j<nw;j++){const w=-1+2*j/(nw-1);
+    for(let i=0;i<ns;i++){const s=i/(ns-1),k=j*ns+i;
+      const hw=0.15*Math.pow(Math.max(0,Math.sin(PI*s)),0.75)*len/0.42;
+      const a=0.07+s*len,b=w*hw,c=0.05*Math.abs(w)-0.10*s*s;
+      for(let q=0;q<3;q++)P[k*3+q]=base[q]+d[q]*a+wd[q]*b+up[q]*c;
+      S[k]=s;}}
+  gradN(P,N,0,nw,ns);
+  for(let k=0;k<ns*nw;k++){if(N[k*3]*up[0]+N[k*3+1]*up[1]+N[k*3+2]*up[2]+1e-9<0)for(let q=0;q<3;q++)N[k*3+q]*=-1}
+  return{P,N,S};
+}
+[[0.32,-1,0.42,0.35,1],[0.55,1,0.36,0.45,-1]].forEach((a,m)=>{
+  const L=leaf(...a),o=m?O_L2:O_L1;BP.set(L.P,o*3);BN.set(L.N,o*3);
+  for(let i=0;i<N_LF;i++){ORD[o+i]=a[0]+0.05+L.S[i]*0.25;PART[o+i]=m+1;KIND[o+i]=LEAF}
+});
+
+// sepals
+const SS=[],SW=[];for(let j=0;j<9;j++)for(let i=0;i<34;i++){SS.push(i/33);SW.push(-1+2*j/8)}
+for(let i=0;i<N_SEP;i++){ORD[O_SEP+i]=1+0.1*SS[i%306];PART[O_SEP+i]=3;KIND[O_SEP+i]=SEPAL}
+function sepals(op){
+  const L=0.36-0.06*op;
+  for(let m=0;m<5;m++){const a=TAU*m/5+0.3;
+    for(let q=0;q<306;q++){
+      const s=SS[q],w=SW[q],beta=(1.05+0.35*op)+(0.55+0.75*op)*s;
+      const r=0.045+L*s*Math.sin(beta),ang=a+w*0.10*Math.pow(1-s,1.3)/Math.max(r/0.2,0.25),y=HEAD_Y+0.02+L*s*Math.cos(beta);
+      const i=(O_SEP+m*306+q)*3;
+      BP[i]=Math.cos(ang)*r;BP[i+1]=y;BP[i+2]=Math.sin(ang)*r;
+      const nx=Math.cos(ang)*Math.cos(beta),ny=-Math.sin(beta),nz=Math.sin(ang)*Math.cos(beta),l=Math.hypot(nx,ny,nz);
+      BN[i]=nx/l;BN[i+1]=ny/l;BN[i+2]=nz/l;
+    }}
+}
+
+// bloom: one spiral surface blended from a closed bud
+const TH=new Float64Array(NT),XC=new Float64Array(NT),STH=new Float64Array(NT),CTH=new Float64Array(NT),FR=new Float64Array(NX);
+for(let it=0;it<NT;it++){
+  const th=2.2*PI+(20*PI-2.2*PI)*it/(NT-1);TH[it]=th;STH[it]=Math.sin(th);CTH[it]=Math.cos(th);
+  XC[it]=1-0.5*Math.pow(1.25*Math.pow(1-((3.6*th)%TAU)/PI,2)-0.25,2);
+}
+const PV=new Float32Array(N_PET),PSJ=new Float32Array(N_PET),PJ=new Int16Array(N_PET),BUD=new Float32Array(N_PET*3),OUTER=[];
+for(let ix=0;ix<NX;ix++){
+  const h=ix/(NX-1);FR[ix]=1.95653*h*h*Math.pow(1.27689*h-1,2);
+  for(let it=0;it<NT;it++){
+    const i=ix*NT+it,thn=it/(NT-1);
+    PV[i]=h;PSJ[i]=1-thn;PJ[i]=Math.floor(3.6*TH[it]/TAU)-3;
+    const rb=0.170*Math.pow(h,0.70)*Math.pow(1-h,0.75)/0.367*(1-0.30*thn)+0.003;
+    BUD[i*3]=rb*STH[it];BUD[i*3+1]=HEAD_Y+0.03+0.52*h*(1-0.06*thn);BUD[i*3+2]=rb*CTH[it];
+    ORD[O_PET+i]=1.10+h*0.42+(1-thn)*0.10;PART[O_PET+i]=10+PJ[i];KIND[O_PET+i]=h>0.93?EDGE:PETAL;
+    if(PSJ[i]>0.55)OUTER.push(i);
+  }
+}
+function petals(op){
+  const A=1.60+4.00*op,w=smooth(op/0.6),sp=new Float64Array(NT),cp=new Float64Array(NT);
+  for(let it=0;it<NT;it++){const phi=(PI/2)*Math.exp(-TH[it]/(A*PI));sp[it]=Math.sin(phi);cp[it]=Math.cos(phi)}
+  for(let ix=0;ix<NX;ix++){const xx=ix/(NX-1),f=FR[ix];
+    for(let it=0;it<NT;it++){
+      const i=ix*NT+it,yy=f*sp[it],r=XC[it]*(xx*sp[it]+yy*cp[it]);
+      let x=r*STH[it]*SIZE,y=XC[it]*(xx*cp[it]-yy*sp[it])*SIZE,z=r*CTH[it]*SIZE;
+      y*=0.84+0.16*op;x*=1.05-0.05*op;z*=1.05-0.05*op;y+=HEAD_Y;
+      const o=(O_PET+i)*3;
+      BP[o]=BUD[i*3]*(1-w)+x*w;BP[o+1]=BUD[i*3+1]*(1-w)+y*w;BP[o+2]=BUD[i*3+2]*(1-w)+z*w;
+    }}
+  gradN(BP,BN,O_PET,NX,NT);
+  for(let ix=0;ix<NX;ix++)for(let it=0;it<NT;it++){
+    const o=(O_PET+ix*NT+it)*3;
+    if(BN[o]*STH[it]+BN[o+1]*0.2+BN[o+2]*CTH[it]+1e-9<0){BN[o]*=-1;BN[o+1]*=-1;BN[o+2]*=-1}
+  }
+}
+const bloom=t=>{const u=clamp((t-5.5)/9,0,1);return u*(2-u)*0.55+u*u*(3-2*u)*0.45};
+const sway=t=>0.22*Math.sin(Math.max(t-7,0)*0.35)*smooth((t-7)/4);
+
+// falling drops hang on low petal tips
+petals(1);
+const low=[];for(let i=0;i<N_PET;i++)if(PSJ[i]>0.7&&PV[i]>0.82)low.push(i);
+low.sort((a,b)=>BP[(O_PET+a)*3+1]-BP[(O_PET+b)*3+1]);
+const DROP_AT=[0,67,134,201].map(k=>low[k]),DROP_T0=[13.4,14.9,16.2,17.4];
+const SPK=rand(13,1600,5),GL=rand(21,700,5),DEW=rand(31,40,2),SPL=rand(51,8,2);
+
+// camera
+const EYE=[0,1.75,4],FW=nrm([0-EYE[0],-0.05-EYE[1],0-EYE[2]]),RT=nrm(cross(FW,[0,1,0])),UP=cross(RT,FW),VIEW=FW.map(a=>-a);
+const KEY=nrm([-0.35,0.85,0.65]);
+const CW=9,CH=14,W=1080,H=960,COLS=120,ROWS=68,NC=COLS*ROWS,ASPECT=(COLS*CW)/(ROWS*CH),F=2.9;
+const PARTG=new Int16Array(NC),DEPTH=new Float32Array(NC),LUM=new Float32Array(NC),TAG=new Uint8Array(NC);
+const CHR=new Uint8Array(NC),LM=new Float32Array(NC),TG=new Uint8Array(NC),PD=new Float32Array(NC),PIDX=new Int32Array(NC);
+const CAP=NB+4000,CI=new Int32Array(CAP),CZ=new Float32Array(CAP),CS=new Float32Array(CAP),CT=new Uint8Array(CAP);
+const TIPS=new Float32Array(3*8000);let nc=0,nt=0,gz=0;
+
+function cell(x,y,z){
+  const rx=x-EYE[0],ry=y-EYE[1],rz=z-EYE[2],d=rx*FW[0]+ry*FW[1]+rz*FW[2];
+  if(d<=0.2)return -1;gz=d;
+  const px=rx*RT[0]+ry*RT[1]+rz*RT[2],py=rx*UP[0]+ry*UP[1]+rz*UP[2];
+  const ix=((0.5+px/d*F*0.5)*COLS)|0,iy=((0.5-py/d*F*0.5*ASPECT)*ROWS)|0;
+  return ix<0||ix>=COLS||iy<0||iy>=ROWS?-1:iy*COLS+ix;
+}
+function cand(x,y,z,s,T){
+  if(s<=0.02||nc>=CAP)return;const c=cell(x,y,z);if(c<0)return;
+  CI[nc]=c;CZ[nc]=gz;CS[nc]=s;CT[nc]=T;nc++;
+}
+function sparks(t){
+  if(!nt||t>5.6)return;
+  for(const g of SPK){
+    const k=(g[0]*nt)|0,age=(t*1.7+g[1])%1,a=g[2]*TAU,ta=age*0.55,sp=0.3+0.5*g[3];
+    const x=TIPS[k*3]+Math.cos(a)*sp*ta,y=TIPS[k*3+1]+(0.3+0.7*g[4])*ta-0.5*1.4*ta*ta,z=TIPS[k*3+2]+Math.sin(a)*sp*ta;
+    cand(x,y,z,Math.pow(1-age,1.4)*(0.6+0.4*Math.sin(age*25+a)),g[3]>0.6?GLINT:DUST);
+  }
+}
+function glitter(t){
+  for(const g of GL){
+    const a=g[0]*TAU+t*(0.05+0.08*g[1]),r=0.55+1.6*Math.pow(g[2],0.7),y=-1.1+2.3*g[3]+0.05*Math.sin(t*0.6+g[4]*TAU);
+    const tw=Math.pow(clamp(Math.sin(t*(1.2+2.5*g[1])+g[4]*40),0,1),6),glow=(0.10+0.85*tw)*smooth((t-1-g[3]*3)/1.5);
+    cand(Math.cos(a)*r,y,Math.sin(a)*r*0.6-0.35,glow,g[4]<0.12?FIRE_B:g[4]<0.3?FIRE_R:GLINT);
+  }
+}
+function drops(t){
+  DROP_AT.forEach((idx,m)=>{
+    const tau=t-DROP_T0[m];if(tau<0)return;
+    const o=(O_PET+idx)*3,X=WP[o],Y=WP[o+1]-0.012,Z=WP[o+2]+0.01;
+    if(tau<1.4){const g=0.006+0.012*tau/1.4,s=0.8+0.5*tau/1.4;
+      [[0,0],[g,0],[-g,0],[0,-g],[0,-2*g]].forEach(([dx,dy])=>cand(X+dx,Y+dy,Z,s,FIRE_B));return}
+    const u=tau-1.4,y=Y-0.5*G*u*u;
+    if(y>FLOOR+0.02){const v=G*u;[0,0.02,0.04,0.07,0.10].forEach((b,j)=>cand(X,y+b*Math.min(v,1.2),Z,1.3-0.22*j,FIRE_B))}
+    else{const w=u-Math.sqrt(2*(Y-FLOOR)/G);if(w>0.7)return;
+      for(const s of SPL){const a=s[0]*TAU,sp=0.25+0.35*s[1],py=FLOOR+0.02+0.9*sp*w-0.5*G*w*w;
+        if(py<FLOOR)continue;cand(X+Math.cos(a)*sp*w,py,Z+Math.sin(a)*sp*w*0.5,0.9*(1-w/0.7),FIRE_B)}}
+  });
+}
+
+function outlineLetter(gx,gy){
+  const ax=Math.abs(gx),ay=Math.abs(gy);if(ax+ay===0)return AT["+"];
+  return AT[ax>2*ay?"|":ay>2*ax?(gy>0?"_":"-"):(gx*gy>0?"/":"\\")];
+}
+function rays(cy,cx,reach,str=1){
+  for(let d=1;d<=reach;d++){
+    const fade=(1-d/(reach+1))*str;
+    for(const [dy,dx,ch] of [[0,1,"-"],[0,-1,"-"],[1,0,"|"],[-1,0,"|"]]){
+      const y=cy+dy*d,x=cx+dx*d*2,i=y*COLS+x;
+      if(y>=0&&y<ROWS&&x>=0&&x<COLS&&LM[i]<fade){CHR[i]=AT[ch];LM[i]=fade;TG[i]=GLINT}
+    }
+    if(d<=reach>>1)for(const [dy,dx,ch] of [[1,1,"\\"],[-1,-1,"\\"],[1,-1,"/"],[-1,1,"/"]]){
+      const y=cy+dy*d,x=cx+dx*d,i=y*COLS+x;
+      if(y>=0&&y<ROWS&&x>=0&&x<COLS&&LM[i]<fade*0.7){CHR[i]=AT[ch];LM[i]=fade*0.7;TG[i]=GLINT}
+    }
+  }
+  CHR[cy*COLS+cx]=AT["*"];LM[cy*COLS+cx]=1;
+}
+
+function frame(t){
+  const op=bloom(t),yaw=sway(t),cy=Math.cos(yaw),sy=Math.sin(yaw);
+  petals(op);sepals(op);
+  const head=(t-0.3)/5.1*1.66,vel=(sway(t+0.05)-sway(t-0.05))/0.1,rip=0.010*smooth((t-8)/2);
+  const rim=nrm([Math.cos(t*0.8),0.4,Math.sin(t*0.8)]),hk=nrm(KEY.map((a,i)=>a+VIEW[i])),hr=nrm(rim.map((a,i)=>a+VIEW[i]));
+  for(let i=0;i<NB;i++){
+    const i3=i*3,ip=i>=O_PET,l=i-O_PET;
+    let x=BP[i3],y=BP[i3+1],z=BP[i3+2];
+    if(ip){const lo=clamp((PSJ[l]-0.45)/0.55,0,1)*PV[l]*PV[l]*op;x-=0.10*vel*lo;y+=(rip*Math.sin(t*2.4+PJ[l]*1.7)-0.006*Math.abs(vel))*lo}
+    WP[i3]=cy*x+sy*z;WP[i3+1]=y;WP[i3+2]=-sy*x+cy*z;
+    const a=BN[i3],b=BN[i3+1],c=BN[i3+2],nx=cy*a+sy*c,nz=-sy*a+cy*c;
+    const df=Math.max(0,nx*KEY[0]+b*KEY[1]+nz*KEY[2]);
+    const sp=Math.pow(Math.max(0,nx*hk[0]+b*hk[1]+nz*hk[2]),24)+0.7*Math.pow(Math.max(0,nx*hr[0]+b*hr[1]+nz*hr[2]),18);
+    SH[i]=(0.62+0.60*df+(ip?0.35:0.25)*sp)*(ip?0.74+0.26*PSJ[l]:1);
+  }
+  KW.set(KIND);
+  if(op>0.85)for(let n=0;n<DEW.length;n++){
+    const idx=O_PET+OUTER[(DEW[n][0]*OUTER.length)|0],tw=Math.pow(clamp(Math.sin(t*3+DEW[n][1]*30),0,1),8);
+    if(tw>0.4)KW[idx]=GLINT;SH[idx]=Math.max(SH[idx],0.6+0.6*tw);
+  }
+  PARTG.fill(-1);DEPTH.fill(99);LUM.fill(0);TAG.fill(0);PD.fill(99);PIDX.fill(-1);nc=0;nt=0;
+  for(let i=0;i<NB;i++){
+    const i3=i*3,x=WP[i3],y=WP[i3+1],z=WP[i3+2],ord=ORD[i],k=smooth((head-ord)/(ord>=1?0.09:0.05));
+    if(k<0.96){
+      if(Math.abs(head-ord)<0.03&&ord<1){if(nt<8000){TIPS[nt*3]=x;TIPS[nt*3+1]=y;TIPS[nt*3+2]=z;nt++}cand(x,y,z,1.2,GLINT)}
+      continue;
+    }
+    const c=cell(x,y,z);
+    if(c>=0&&gz<DEPTH[c]){DEPTH[c]=gz;PARTG[c]=PART[i];LUM[c]=SH[i];TAG[c]=KW[i]}
+    cand(x,2*FLOOR-y,z,0.18*clamp(SH[i],0,1.2),REFL);
+  }
+  sparks(t);glitter(t);drops(t);
+
+  // outlines, fill characters
+  let count=0;
+  for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++){
+    const i=r*COLS+c,part=PARTG[i];
+    if(part<0){CHR[i]=0;LM[i]=0;TG[i]=TAG[i];continue}
+    count++;
+    let edge=false,gx=0,gy=0;
+    for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+      if(!dx&&!dy)continue;
+      const rr=r+dy,cc=c+dx,inb=rr>=0&&rr<ROWS&&cc>=0&&cc<COLS;
+      const nb=inb?PARTG[rr*COLS+cc]:-1,nz=inb?DEPTH[rr*COLS+cc]:99;
+      if(nb<0||(nb!==part&&nz>DEPTH[i]+0.035)){gx+=dx;gy+=dy;if(!dx||!dy)edge=true}
+    }
+    const h=(r*7919+c*104729)%9973,lum=LUM[i];
+    const inside=FILL[clamp((lum*3.2)|0,0,3)][(h+Math.floor(t*4+h%11))%12];
+    CHR[i]=TAG[i]===GLINT?AT["*"]:edge?outlineLetter(gx,gy):inside;
+    LM[i]=edge?Math.max(0.85,lum):clamp(0.45+0.55*lum/0.9,0.45,1);
+    TG[i]=TAG[i];
+  }
+  // particles and reflection
+  const drp=[],bri=[];
+  for(let n=0;n<nc;n++){
+    const c=CI[n];if(PARTG[c]>=0)continue;
+    if(CT[n]===FIRE_B&&CS[n]>1)drp.push(c);
+    if(bri.length<5&&CS[n]>0.9&&(CT[n]===GLINT||CT[n]===FIRE_B||CT[n]===FIRE_R))bri.push(n);
+    if(CZ[n]<PD[c]){PD[c]=CZ[n];PIDX[c]=n}
+  }
+  for(let c=0;c<NC;c++){const n=PIDX[c];if(n<0)continue;
+    const s=CS[n],T=CT[n],r=(c/COLS)|0,cc=c%COLS;
+    CHR[c]=T===REFL?FILL[clamp((s*6)|0,0,1)][(r*31+cc)%12]:s>0.7?AT["*"]:s>0.35?AT["+"]:AT["."];
+    LM[c]=clamp(s,0,1);TG[c]=T;
+  }
+  // rays on the brightest glints, drops, dust
+  const top=[];
+  for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++){const i=r*COLS+c;
+    if(PARTG[i]>=0&&TAG[i]===GLINT)top.push([LM[i]+(((r*7919+c*104729)%9973)%7)*0.01,r,c])}
+  top.sort((a,b)=>b[0]-a[0]);
+  top.slice(0,4).forEach(([,r,c],n)=>rays(r,c,(4+6*(0.5+0.5*Math.sin(t*7+n*1.7)))|0));
+  drp.forEach(c=>rays((c/COLS)|0,c%COLS,5));
+  bri.forEach(n=>rays((CI[n]/COLS)|0,CI[n]%COLS,(2+3*Math.min(CS[n],1.1))|0,0.6));
+  return{count,bloom:op,deg:(((yaw*180/PI)%360)+360)%360};
+}
+
+// window
+const cv=document.getElementById("c"),ctx=cv.getContext("2d");
+const mk=()=>{const c=document.createElement("canvas");c.width=W;c.height=H;return c};
+const shape=mk(),trail=mk(),sc=shape.getContext("2d"),tc=trail.getContext("2d");
+const FONT="consolas,menlo,'dejavu sans mono','courier new',monospace";
+const COLORS=[[70,214,96],[52,196,84],[80,206,100],[255,34,64],[255,120,146],[255,255,255],[255,176,204],[188,220,255],[255,214,150],[140,60,76]];
+const hasFilter="filter" in ctx;
+let t=0,paused=false,info={count:0,bloom:0,deg:0};
+
+function draw(){
+  info=frame(t);
+  sc.fillStyle="#000";sc.fillRect(0,0,W,H);
+  sc.font="15px "+FONT;sc.textAlign="center";sc.textBaseline="middle";
+  let last="";
+  for(let i=0;i<NC;i++){
+    const ch=CHR[i];if(!ch)continue;
+    const col=COLORS[Math.min(TG[i],9)],l=clamp(LM[i],0,1),s=`rgb(${col[0]*l|0},${col[1]*l|0},${col[2]*l|0})`;
+    if(s!==last){sc.fillStyle=s;last=s}
+    sc.fillText(CHARS[ch],(i%COLS)*CW+CW/2,((i/COLS)|0)*CH+CH/2+1);
+  }
+  tc.globalCompositeOperation="multiply";tc.fillStyle="rgb(127,127,127)";tc.fillRect(0,0,W,H);   // previous frame fades
+  tc.globalCompositeOperation="lighten";tc.drawImage(shape,0,0);tc.globalCompositeOperation="source-over";
+  present();
+}
+function present(){
+  ctx.globalCompositeOperation="source-over";ctx.filter="none";ctx.globalAlpha=1;
+  ctx.fillStyle="#000";ctx.fillRect(0,0,W,H);ctx.drawImage(trail,0,0);
+  if(hasFilter){
+    ctx.globalCompositeOperation="lighter";
+    ctx.filter="blur(5px)";ctx.globalAlpha=0.75;ctx.drawImage(trail,0,0);
+    ctx.filter="blur(18px)";ctx.globalAlpha=0.45;ctx.drawImage(trail,0,0);
+    ctx.filter="none";ctx.globalAlpha=1;ctx.globalCompositeOperation="source-over";
+  }
+  ctx.font="17px "+FONT;ctx.textAlign="left";ctx.textBaseline="top";
+  const y=H-70;
+  ctx.fillStyle="rgb(120,112,128)";ctx.fillText("@jin_22ee · 2026",64,y-26);
+  ctx.fillStyle="rgb(110,104,120)";
+  ctx.fillText(`bloom ${(info.bloom*100).toFixed(1).padStart(5)}%   sway ${info.deg.toFixed(2).padStart(6,"0")}°`,64,y);
+  ctx.fillText(`letters ${info.count.toLocaleString("en-US").padStart(5,"0")}`,64,y+26);
+  ctx.fillStyle="rgb(255,122,182)";ctx.textAlign="right";
+  ctx.fillText(`${Math.floor(t*2)%2===0?"●":" "} t ${t.toFixed(2).padStart(5,"0")}s`,W-64,30);
+}
+const clearTrail=()=>{tc.globalCompositeOperation="source-over";tc.fillStyle="#000";tc.fillRect(0,0,W,H)};
+clearTrail();draw();
+let prev=performance.now();
+function tick(now){
+  requestAnimationFrame(tick);
+  const dt=(now-prev)/1000;if(dt<1/31)return;prev=now;
+  if(paused)return;
+  t+=Math.min(dt,1/15);
+  if(t>LOOP){t=0;clearTrail()}
+  draw();
+}
+requestAnimationFrame(tick);
+addEventListener("keydown",e=>{
+  if(e.code==="Space"){paused=!paused;e.preventDefault()}
+  else if(e.key==="r"||e.key==="R"){t=0;clearTrail();draw()}
+  else if(e.key==="s"||e.key==="S"){cv.toBlob(b=>{const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=`rose_${Date.now()}.png`;a.click()})}
+});
+</script></body></html>
